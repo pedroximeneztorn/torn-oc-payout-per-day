@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Torn OC 2.0 Daily Payout
 // @namespace    http://tampermonkey.net/
-// @version      0.1.0
-// @description  Estimates min/max/avg/daily payout per slot for OC 2.0 crimes, with a 24h API price cache.
+// @version      0.2.0
+// @description  Estimates min/max/avg/daily payout per slot for OC 2.0 crimes, with a 24h API price cache. Optionally weights success by who's already in the crime.
 // @author       rem4rk
 // @author       PedroXimenez
 // @license      MIT
@@ -11,6 +11,8 @@
 // @grant        GM_getValue
 // @grant        GM_xmlhttpRequest
 // @grant        GM_registerMenuCommand
+// @connect      api.torn.com
+// @connect      tornprobability.com
 // ==/UserScript==
 
 (function () {
@@ -48,6 +50,20 @@
     // setting exists yet.
     const DEFAULT_SUCCESS_BASELINE_PCT = 80;
 
+    // Weighted success: the success chance assumed for whoever fills an
+    // open role (e.g. the faction's minimum to join).
+    const DEFAULT_ASSUMED_JOIN_PCT = 70;
+
+    // Role weights from tornprobability.com, the endpoint JohnNash's "Torn OC
+    // Weights Under Roles" reads: { "StageFright": { "Sniper": 46.3, ... } },
+    // summing to ~100 per crime.
+    const ROLE_WEIGHTS_URL = 'https://tornprobability.com:3000/api/GetRoleWeights';
+    const ROLE_WEIGHTS_KEY = 'ocRoleWeights';
+    // Fitted from crowdsourced outcomes, so they move slowly: refetch weekly.
+    const ROLE_WEIGHTS_CACHE_MS = 7 * 24 * 60 * 60 * 1000;
+    // Pause after a failed fetch so a dead server isn't hit on every DOM change.
+    const FETCH_RETRY_MS = 10 * 60 * 1000;
+
     // `slots` is the participant count from (and matches `days` since
     // each member has a 24h planning window and slots plan sequentially).
     //
@@ -63,7 +79,7 @@
     // — as charted on tornprobability.com (Nov 2026 snapshot): min/max over
     // every recorded *successful* outcome, and `payoutAvg` weighted by how
     // often each outcome was seen. Failure outcomes are barely recorded
-    // there, so success odds still come from the user's success baseline.
+    // there, so success odds come from settings (baseline or role-weighted).
     // Where `payoutAvg` is absent the midpoint of the range is used. The
     // Torncity wiki remains the source for lengths, slots and item drops.
     //
@@ -229,14 +245,22 @@
         apiKey: '',
         factionPayout: 90,
         successBaseline: DEFAULT_SUCCESS_BASELINE_PCT,
+        assumedJoinPct: DEFAULT_ASSUMED_JOIN_PCT,
         marketCache: {},
         lastMarketSync: 0,
+        // Off by default: many people already run a weights script, and two
+        // weight boxes per role is noise.
+        showRoleWeights: false,
+        // Weight this crime's success by the members already in it. Falls
+        // back to the flat baseline whenever weights are unavailable.
+        weightedSuccess: true,
     };
 
     function normalizeSettings(raw) {
         const s = raw && typeof raw === 'object' ? raw : {};
         const payout = Number(s.factionPayout);
         const baseline = Number(s.successBaseline);
+        const assumedJoin = Number(s.assumedJoinPct);
         const sync = Number(s.lastMarketSync);
         // Cache values used to be raw numbers (market price only). They're
         // now {market, sell} objects — wipe entries that don't match the new
@@ -253,8 +277,13 @@
             successBaseline: Number.isFinite(baseline) && baseline >= 0 && baseline <= 100
                 ? baseline
                 : DEFAULT_SUCCESS_BASELINE_PCT,
+            assumedJoinPct: Number.isFinite(assumedJoin) && assumedJoin >= 0 && assumedJoin <= 100
+                ? assumedJoin
+                : DEFAULT_ASSUMED_JOIN_PCT,
             marketCache,
             lastMarketSync: marketCache === s.marketCache && Number.isFinite(sync) ? sync : 0,
+            showRoleWeights: typeof s.showRoleWeights === 'boolean' ? s.showRoleWeights : DEFAULT_SETTINGS.showRoleWeights,
+            weightedSuccess: typeof s.weightedSuccess === 'boolean' ? s.weightedSuccess : DEFAULT_SETTINGS.weightedSuccess,
         };
     }
 
@@ -318,6 +347,7 @@
             accentGreen: '#00ff00',
             accentAmber: '#ffb300',
             accentCyan: '#37bcd6',
+            accentBlue: '#4d9fff',
             divider: '#333',
             shadow: '1px 1px 0px #000, -1px -1px 0px #000',
             buttonBg: '#222',
@@ -334,6 +364,7 @@
             accentGreen: '#0a7000',
             accentAmber: '#aa6000',
             accentCyan: '#2a8aa8',
+            accentBlue: '#1a5fb4',
             divider: '#ccc',
             shadow: 'none',
             buttonBg: '#e8e8e8',
@@ -358,6 +389,10 @@
         return isDarkMode() ? THEMES.dark : THEMES.light;
     }
 
+    const escapeHtml = (str) => String(str).replace(/[&<>"']/g, c => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    })[c]);
+
     // --- Style helper ---
     const fText = (color, size = '12px', bold = 'bold') => `
         color: ${color} !important;
@@ -371,6 +406,7 @@
     // --- API & caching ---
     let syncInFlight = false;
     let pendingForceSync = false;
+    let lastMarketAttempt = 0;
 
     // Persisted across re-renders so the user's collapse state survives
     // settings changes that re-inject the panel. Defaults closed; the
@@ -433,6 +469,8 @@
             console.log('[OC] Market cache fresh (<24h).');
             return;
         }
+        if (!force && Date.now() - lastMarketAttempt < FETCH_RETRY_MS) return;
+        lastMarketAttempt = Date.now();
 
         console.log('[OC] Syncing market prices via Torn API...');
         syncInFlight = true;
@@ -496,6 +534,202 @@
         });
     }
 
+    // --- Role weights (tornprobability.com) ---
+    // Lookup key for both crime and role names: the API writes
+    // "GuardianÁngels" / "Muscle1" where the page shows "Guardian Angels" /
+    // "Muscle #1", so strip accents, case and anything non-alphanumeric.
+    function weightKey(s) {
+        return (s || '')
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .toLowerCase()
+            .replace(/[^a-z0-9]/g, '');
+    }
+
+    // Re-key the API payload; the fit has a few tiny negatives, clamp to 0.
+    function parseRoleWeights(raw) {
+        const out = {};
+        for (const [crime, roles] of Object.entries(raw)) {
+            out[weightKey(crime)] = Object.fromEntries(Object.entries(roles)
+                .filter(([, w]) => typeof w === 'number')
+                .map(([role, w]) => [weightKey(role), Math.max(0, w)]));
+        }
+        return out;
+    }
+
+    let roleWeights = GM_getValue(ROLE_WEIGHTS_KEY, { data: null, fetchedAt: 0 });
+    let roleWeightsInFlight = false;
+    const roleWeightsStatus = () => roleWeights.data ? `loaded ${formatRelativeTime(roleWeights.fetchedAt)}` : 'not loaded';
+    let roleWeightsLastAttempt = 0;
+
+    // `force` skips the weekly cache and the retry pause.
+    function syncRoleWeights(force = false) {
+        if (roleWeightsInFlight) return;
+        const now = Date.now();
+        if (!force) {
+            if (!(settings.showRoleWeights || settings.weightedSuccess)) return;
+            if (roleWeights.data && now - roleWeights.fetchedAt < ROLE_WEIGHTS_CACHE_MS) return;
+            if (now - roleWeightsLastAttempt < FETCH_RETRY_MS) return;
+        }
+        roleWeightsInFlight = true;
+        roleWeightsLastAttempt = now;
+        const fail = (why) => {
+            roleWeightsInFlight = false;
+            console.log('[OC] Role weights fetch failed:', why);
+        };
+        GM_xmlhttpRequest({
+            method: 'GET',
+            url: ROLE_WEIGHTS_URL,
+            timeout: 15_000,
+            onload: (res) => {
+                let data;
+                try {
+                    data = parseRoleWeights(JSON.parse(res.responseText));
+                } catch (e) {
+                    return fail(`HTTP ${res.status}, ${e}`);
+                }
+                if (res.status !== 200 || !Object.values(data).some(t => Object.keys(t).length)) {
+                    return fail(`HTTP ${res.status}, no usable weights`);
+                }
+                roleWeightsInFlight = false;
+                roleWeights = { data, fetchedAt: Date.now() };
+                GM_setValue(ROLE_WEIGHTS_KEY, roleWeights);
+                const statusEl = document.getElementById('oc-weights-status');
+                if (statusEl) {
+                    statusEl.textContent = roleWeightsStatus();
+                    flashSaved(statusEl);
+                }
+                redrawStats();
+            },
+            onerror: () => fail('request failed'),
+            ontimeout: () => fail('timed out'),
+        });
+    }
+
+    // Weight for one role of one crime, or null if unknown. A page role
+    // "Muscle #1" is tried as "muscle1" and then as plain "muscle", since the
+    // API only numbers roles that appear more than once.
+    function lookupRoleWeight(crimeTitle, roleTitle) {
+        const table = roleWeights.data?.[weightKey(crimeTitle)];
+        if (!table) return null;
+        const key = weightKey(roleTitle);
+        if (key in table) return table[key];
+        const base = key.replace(/\d+$/, '');
+        return base !== key && base in table ? table[base] : null;
+    }
+
+    // Your player id, from the page's hidden #torn-user JSON.
+    function myPlayerId() {
+        try {
+            return String(JSON.parse(document.getElementById('torn-user')?.value || '{}').id || '');
+        } catch (e) {
+            return '';
+        }
+    }
+
+    // Each role slot on a card: title, the success chance in its header,
+    // whether a member holds it (profile link, not waitingJoin), and whether
+    // that member is you. Open slots show *your* chance, filled ones the
+    // member's.
+    function readSlots(crime, slotHeaderClass, successClass) {
+        const me = myPlayerId();
+        return Array.from(crime.querySelectorAll(`.${slotHeaderClass}`)).map(header => {
+            const el = header.parentElement;
+            const chance = parseFloat(header.querySelector(`.${successClass}`)?.textContent);
+            const waiting = Array.from(el.classList).some(c => c.startsWith('waitingJoin___'));
+            const member = el.querySelector('a[href*="profiles.php?XID="]')?.getAttribute('href').match(/XID=(\d+)/)?.[1];
+            const filled = !waiting && !!member;
+            return {
+                el,
+                role: header.querySelector('[class*="title___"]')?.textContent.trim() || '',
+                chance: Number.isFinite(chance) ? chance : null,
+                filled,
+                mine: filled && !!me && member === me,
+            };
+        });
+    }
+
+    // Σ(weight × chance) / Σweight: filled roles use the member's chance,
+    // open ones `openPct`. Returns { rate, parts }, or { rate: null, reason }
+    // and the caller falls back to the flat baseline.
+    function estimateWeightedSuccess(title, config, slots, openPct) {
+        if (!roleWeights.data) return { rate: null, reason: 'role weights not loaded' };
+        if (slots.length !== config.slots) return { rate: null, reason: `found ${slots.length} of ${config.slots} roles on the card` };
+        let sumW = 0;
+        let sumWC = 0;
+        const parts = [];
+        for (const s of slots) {
+            const w = lookupRoleWeight(title, s.role);
+            if (w == null) return { rate: null, reason: `no weight for ${s.role}` };
+            if (s.filled && s.chance == null) return { rate: null, reason: `no success chance shown for ${s.role}` };
+            const c = s.filled ? s.chance : openPct;
+            sumW += w;
+            sumWC += w * c;
+            parts.push({ role: s.role, weight: w, chance: c, filled: s.filled });
+        }
+        if (sumW <= 0) return { rate: null, reason: 'role weights are all 0' };
+        return { rate: sumWC / sumW / 100, parts };
+    }
+
+    // Small "34.0%" role-weight label under each role. Skipped on any slot that
+    // already has the Torn OC Weights Under Roles script's own box.
+    function drawRoleWeights(title, slots) {
+        const t = currentTheme();
+        // Rounded as shown, so roles that display the same value tie. ▲ / ▼
+        // mark the crime's highest / lowest role: grey if someone already
+        // holds it, blue if you can take it. When the top (or bottom) role is
+        // taken, the highest (or lowest) role you can take gets a blue mark
+        // too. Open roles where your chance is under the joiner % (your
+        // faction's minimum) are greyed and unmarked. Your own role counts as
+        // one you can take, so ▲ shows whether a better one was open.
+        const shown = slots.map(s => {
+            const w = lookupRoleWeight(title, s.role);
+            return w == null ? null : Number(w.toFixed(1));
+        });
+        const known = shown.filter(w => w != null);
+        const minPct = settings.assumedJoinPct;
+        const takeable = slots.map(s => s.mine || (!s.filled && !(s.chance != null && s.chance < minPct)));
+        const open = shown.filter((w, i) => w != null && takeable[i]);
+        const [hi, lo] = [Math.max(...known), Math.min(...known)];
+        const [openHi, openLo] = [Math.max(...open), Math.min(...open)];
+        const spread = known.length > 1 && hi !== lo;
+        const openSpread = open.length > 1 && openHi !== openLo;
+        slots.forEach((s, i) => {
+            const existing = s.el.querySelector(':scope > .oc-eff-weight');
+            const w = settings.showRoleWeights && !s.el.querySelector('.oc-weight-box') ? shown[i] : null;
+            if (w == null) {
+                existing?.remove();
+                return;
+            }
+            const isOpenPick = openSpread && takeable[i];
+            let mark = '';
+            const takenByOther = s.filled && !s.mine;
+            if (takenByOther || takeable[i]) {
+                if (spread && (w === hi || (isOpenPick && w === openHi))) mark = '▲';
+                else if (spread && (w === lo || (isOpenPick && w === openLo))) mark = '▼';
+            }
+            const markColor = takenByOther ? t.textMuted : t.accentBlue;
+            const textColor = takeable[i] ? t.accentCyan : t.textMuted;
+            // Only touch the DOM when something visible changes, so our own
+            // mutation doesn't keep re-triggering the observer.
+            const key = `${w}|${mark}|${mark && markColor}|${textColor}`;
+            if (existing?.dataset.k === key) return;
+            const label = existing || document.createElement('div');
+            label.className = 'oc-eff-weight';
+            label.dataset.k = key;
+            label.title = 'Role weight: how much this role counts towards success. Grey ▲ / ▼: highest / lowest role on this crime, already taken. Blue ▲ / ▼: highest / lowest you can take. Grey weight: taken, or your chance is under your joiner %.';
+            label.setAttribute('style', `${fText(textColor, '10px', 'normal')} text-align:center; padding:2px 0; border-top:1px solid ${t.divider};`);
+            label.textContent = `${w.toFixed(1)}%`;
+            if (mark) {
+                const b = document.createElement('b');
+                b.setAttribute('style', `font-family: Arial, Helvetica, sans-serif !important; color: ${markColor} !important;`);
+                b.textContent = ` ${mark}`;
+                label.appendChild(b);
+            }
+            if (!existing) s.el.appendChild(label);
+        });
+    }
+
     // --- UI ---
     function injectControlPanel() {
         if (document.getElementById('oc-persistent-panel')) return;
@@ -531,6 +765,23 @@
             ? ` background:${t.accentAmber}; color:#000; border-color:${t.accentAmber}; font-weight:bold;`
             : '';
 
+        // Settings rows: label, control, short hint. Percentages are number
+        // fields saved on change; on/off options are switches.
+        const label = (text) => `<span style="${fText(t.textPrimary, '11px', 'normal')}">${text}</span>`;
+        const hint = (text) => `<span style="${fText(t.textMuted, '10px', 'normal')}">${text}</span>`;
+        const pctInput = (key) => `<span style="${fText(t.accentGreen, '11px')}"><input type="number" min="0" max="100" step="1" data-pct="${key}" value="${settings[key]}" style="width:4.5em; background:${t.buttonBg}; color:${t.textPrimary}; border:1px solid ${t.buttonBorder}; font-family:'Courier New', monospace; font-size:11px; padding:1px 4px;"> %</span>`;
+        const toggleSwitch = (key) => {
+            const on = settings[key];
+            return `<button type="button" role="switch" aria-checked="${on}" data-switch="${key}" style="
+                position:relative; width:30px; height:16px; padding:0; cursor:pointer; border-radius:8px;
+                border:1px solid ${on ? t.accentGreen : t.buttonBorder};
+                background:${on ? t.accentGreen : t.buttonBg};">
+                <span style="position:absolute; top:1px; ${on ? 'right' : 'left'}:1px; width:12px; height:12px; border-radius:50%; background:${on ? t.bg : t.textMuted};"></span>
+            </button>`;
+        };
+        const sectionTitle = (text) => `<div style="${fText(t.textMuted, '10px', 'normal')} text-transform:uppercase; letter-spacing:0.05em; margin:2px 0 6px;">${text}</div>`;
+        const grid = 'display:grid; grid-template-columns: max-content max-content 1fr; gap:6px 12px; align-items:center;';
+
         // No-API-key state forces open; otherwise honour the persisted
         // `panelExpanded` toggle state so settings changes don't snap the
         // panel shut.
@@ -557,9 +808,7 @@
             ">
                 <span class="oc-chevron" style="display:inline-block; width:10px;">${initiallyOpen ? '▼' : '▶'}</span>
                 <span style="flex:1;">${noKey ? '⚠ OC Efficiency — API key needed' : 'OC Efficiency settings'}</span>
-                <span class="oc-toggle-summary" style="${fText(t.textMuted, '11px', 'normal')} display:${initiallyOpen ? 'none' : 'inline'};">
-                    <span id="oc-cut-summary" style="color:${t.accentGreen};">${settings.factionPayout}%</span> cut · <span id="oc-success-summary" style="color:${t.accentGreen};">${settings.successBaseline}%</span> success
-                </span>
+                <span class="oc-toggle-summary" style="${fText(t.textMuted, '11px', 'normal')} display:${initiallyOpen ? 'none' : 'inline'};">${panelSummary(t)}</span>
             </div>
             <div class="oc-body" style="
                 display:${initiallyOpen ? 'block' : 'none'};
@@ -571,23 +820,21 @@
                         Add a Torn API key so the script can fetch market and sell prices for item-reward crimes (Stage Fright, Window of Opportunity, Crane Reaction, etc.). Cash-reward crimes work without one.
                     </div>
                 ` : ''}
-                <div style="display:grid; grid-template-columns: max-content 1fr; gap:4px 10px; align-items:baseline; margin-bottom:8px;">
-                    <span style="${fText(t.textMuted, '11px', 'normal')}">Faction payout</span>
-                    <span style="${fText(t.accentGreen, '11px')}"><span id="oc-cut-display">${settings.factionPayout}%</span></span>
-                    <span style="${fText(t.textMuted, '11px', 'normal')}">Success baseline</span>
-                    <span style="${fText(t.accentGreen, '11px')}"><span id="oc-success-display">${settings.successBaseline}%</span></span>
-                    ${settings.apiKey ? `
-                        <span style="${fText(t.textMuted, '11px', 'normal')}">API key</span>
-                        <span style="${fText(t.textPrimary, '11px', 'normal')}"><span id="oc-api-key-display">${maskApiKey(settings.apiKey)}</span></span>
-                    ` : ''}
-                    <span style="${fText(t.textMuted, '11px', 'normal')}">Last market sync</span>
-                    <span style="${fText(t.textPrimary, '11px', 'normal')}"><span id="oc-last-sync">${formatRelativeTime(settings.lastMarketSync)}</span></span>
+                ${sectionTitle('Settings')}
+                <div style="${grid}">
+                    ${label('Faction payout')} ${pctInput('factionPayout')} ${hint('share of the payout your faction passes on')}
+                    ${label('Success baseline')} ${pctInput('successBaseline')} ${hint('flat success chance, used when weighting is off or unavailable and for later chain steps')}
+                    ${label('Weighted success')} ${toggleSwitch('weightedSuccess')} ${hint("weight each crime's success by who's in it")}
+                    ${label('Assume joiners at')} ${pctInput('assumedJoinPct')} ${hint('success chance assumed for whoever fills an open role')}
+                    ${label('Show role weights')} ${toggleSwitch('showRoleWeights')} ${hint('weight label under each role')}
                 </div>
-                <div style="display:flex; gap:6px; flex-wrap:wrap;">
-                    <button id="oc-btn-api" style="${btnStyle}${apiBtnAccent}">${settings.apiKey ? 'Update API key' : 'Set API key'}</button>
-                    <button id="oc-btn-payout" style="${btnStyle}">Adjust payout %</button>
-                    <button id="oc-btn-success" style="${btnStyle}">Adjust success %</button>
-                    <button id="oc-btn-sync" style="${btnStyle}">Force market sync</button>
+                <div style="border-top:1px solid ${t.divider}; margin-top:10px; padding-top:8px;">
+                    ${sectionTitle('Status')}
+                    <div style="${grid}">
+                        ${hint('API key')} ${hint(`<span id="oc-api-key-display">${maskApiKey(settings.apiKey)}</span>`)} <span><button id="oc-btn-api" style="${btnStyle}${apiBtnAccent}">${settings.apiKey ? 'Update' : 'Set API key'}</button></span>
+                        ${hint('Last market sync')} ${hint(`<span id="oc-last-sync">${formatRelativeTime(settings.lastMarketSync)}</span>`)} <span><button id="oc-btn-sync" style="${btnStyle}">Force market sync</button></span>
+                        ${hint('Role weights')} ${hint(`<span id="oc-weights-status">${roleWeightsStatus()}</span>`)} <span><button id="oc-btn-weights-sync" style="${btnStyle}">Force weights sync</button></span>
+                    </div>
                 </div>
             </div>
         `;
@@ -613,46 +860,54 @@
             }
         });
 
-        document.getElementById('oc-btn-payout').onclick = promptPayout;
-        document.getElementById('oc-btn-success').onclick = promptSuccessBaseline;
         document.getElementById('oc-btn-sync').onclick = () => syncMarketPrices(true);
         document.getElementById('oc-btn-api').onclick = promptApiKey;
+        document.getElementById('oc-btn-weights-sync').onclick = () => syncRoleWeights(true);
+        panel.querySelectorAll('[data-switch]').forEach(el => {
+            el.onclick = () => applySetting({ [el.dataset.switch]: !settings[el.dataset.switch] });
+        });
+        panel.querySelectorAll('[data-pct]').forEach(el => {
+            el.onchange = () => {
+                const num = parseFloat(el.value);
+                if (num >= 0 && num <= 100) applySetting({ [el.dataset.pct]: num }, false);
+                else el.value = settings[el.dataset.pct];
+            };
+        });
     }
 
-    function promptPayout() {
-        const v = prompt('Enter Faction Payout % (e.g. 90):', String(settings.factionPayout));
-        if (v == null) return;
-        const num = parseFloat(v);
-        if (Number.isFinite(num) && num >= 0 && num <= 100) {
-            saveSettings({ factionPayout: num });
-            const body = document.getElementById('oc-cut-display');
-            const summary = document.getElementById('oc-cut-summary');
-            if (body) body.textContent = `${num}%`;
-            if (summary) summary.textContent = `${num}%`;
-            flashSaved(body);
-            flashSaved(summary);
-            redrawStats();
+    const panelSummary = (t) =>
+        `<span style="color:${t.accentGreen};">${settings.factionPayout}%</span> cut · <span style="color:${t.accentGreen};">${settings.weightedSuccess ? 'weighted' : `${settings.successBaseline}%`}</span> success`;
+
+    // Save a setting and redraw the cards. Switches also rebuild the panel
+    // (kept open) to show their new state; number fields don't, because they
+    // save on blur and a rebuild would swallow the click that caused it.
+    function applySetting(patch, rebuildPanel = true) {
+        saveSettings(patch);
+        if (rebuildPanel) {
+            panelExpanded = true;
+            document.getElementById('oc-persistent-panel')?.remove();
+        } else {
+            const summary = document.querySelector('#oc-persistent-panel .oc-toggle-summary');
+            if (summary) summary.innerHTML = panelSummary(currentTheme());
         }
+        syncRoleWeights();
+        redrawStats();
     }
 
-    function promptSuccessBaseline() {
-        const v = prompt(
-            `Enter the assumed per-crime success rate (0–100).\n\nThis is what we multiply payouts by to estimate expected earnings. Chain antecedents are discounted further by ${(ASSUMPTIONS.chainSpawnProbability * 100).toFixed(0)}% per spawn.`,
-            String(settings.successBaseline),
-        );
+    function promptPct(key, message) {
+        const v = prompt(message, String(settings[key]));
         if (v == null) return;
         const num = parseFloat(v);
-        if (Number.isFinite(num) && num >= 0 && num <= 100) {
-            saveSettings({ successBaseline: num });
-            const body = document.getElementById('oc-success-display');
-            const summary = document.getElementById('oc-success-summary');
-            if (body) body.textContent = `${num}%`;
-            if (summary) summary.textContent = `${num}%`;
-            flashSaved(body);
-            flashSaved(summary);
-            redrawStats();
-        }
+        if (num >= 0 && num <= 100) applySetting({ [key]: num });
     }
+
+    const promptPayout = () => promptPct('factionPayout', 'Enter Faction Payout % (e.g. 90):');
+    const promptSuccessBaseline = () => promptPct('successBaseline',
+        `Enter the assumed per-crime success rate (0–100).\n\nThis is what we multiply payouts by to estimate expected earnings. With weighted success on, it only covers later chain steps and crimes the weighting can't handle. Chain antecedents are discounted further by ${(ASSUMPTIONS.chainSpawnProbability * 100).toFixed(0)}% per spawn.`);
+    const promptAssumedJoin = () => promptPct('assumedJoinPct',
+        'Assume faction-mates join open roles at what success chance? (0–100)\n\nUsed by weighted success, e.g. your faction\'s minimum to join.');
+    const toggleWeightedSuccess = () => applySetting({ weightedSuccess: !settings.weightedSuccess });
+    const toggleRoleWeights = () => applySetting({ showRoleWeights: !settings.showRoleWeights });
 
     function promptApiKey() {
         const v = prompt(
@@ -670,9 +925,7 @@
             document.getElementById('oc-persistent-panel')?.remove();
             syncMarketPrices(true);
             scheduleUpdate(true);
-            // Flash the new API key indicator once the rebuilt panel is in
-            // the DOM (scheduleUpdate runs via RAF; a short delay is enough).
-            setTimeout(() => flashSaved(document.getElementById('oc-api-key-display')), 80);
+            flashSaved(document.getElementById('oc-api-key-display'));
         }
     }
 
@@ -718,6 +971,7 @@
         const panelClass = findClass('panel');
         const successClass = findClass('successChance');
         const joinButtonClass = findClass('joinButton');
+        const slotHeaderClass = findClass('slotHeader');
 
         const cards = document.querySelectorAll('[data-oc-id]');
 
@@ -740,7 +994,17 @@
             const title = crime.querySelector(`.${titleClass}`)?.innerText;
             const config = OC_DATA_BY_TITLE[normalizeTitle(title)];
             const target = crime.querySelector(`.${panelClass}`);
-            if (!config || !target || crime.querySelector('.ev-display-final')) return;
+            const slots = readSlots(crime, slotHeaderClass, successClass);
+            drawRoleWeights(title, slots);
+            if (!config || !target) return;
+
+            // Redraw only when the slots changed (someone joined or left, a
+            // member's chance moved); settings changes and new weights go
+            // through redrawStats, which clears rows.
+            const signature = slots.map(s => `${s.role}:${s.filled ? s.chance : 'open'}`).join('|');
+            const existingRow = crime.querySelector('.ev-display-final');
+            if (existingRow?.dataset.sig === signature) return;
+            existingRow?.remove();
 
             // Walk the chain to find which crime actually pays out and how
             // wide the participant pool is. Non-chain crimes resolve to
@@ -815,10 +1079,16 @@
             //    Terminal = 1 hop (its own success); antecedent = 2; root of
             //    a 3-hop chain = 3. Antecedents also need to spawn the next
             //    crime (n-1 spawn events for an n-step chain).
+            //    With weighted success on, this crime's own step is weighted
+            //    by its members; later chain steps use the baseline.
             const successRate = settings.successBaseline / 100;
             const spawnRate = ASSUMPTIONS.chainSpawnProbability;
             const hops = chainConfigs.length - chainConfigs.findIndex(c => c === config);
-            const successFactor = (successRate ** hops) * (spawnRate ** (hops - 1));
+            const weighted = settings.weightedSuccess
+                ? estimateWeightedSuccess(title, config, slots, settings.assumedJoinPct)
+                : null;
+            const thisRate = weighted?.rate ?? successRate;
+            const successFactor = thisRate * (successRate ** (hops - 1)) * (spawnRate ** (hops - 1));
 
             // 4. Apply faction cut, then success factor, then divide by pool.
             const factionLow = rawLow * factionRate;
@@ -885,9 +1155,22 @@
                 return `<span style="${fText(t.textPrimary, '11px', 'normal')}">${qtyRange(it.qtyLow, it.qtyHigh)} × ${it.name}${weightLabel} @ ${priceCell} = ${subCell}</span>`;
             }).join('<br>');
 
+            const pct = (r, d = 1) => `${(r * 100).toFixed(d)}%`;
+            const thisRateLabel = weighted?.rate != null
+                ? `${pct(thisRate)} weighted`
+                : `${pct(thisRate, 0)} baseline`;
             const successDetail = hops > 1
-                ? `${(successRate * 100).toFixed(0)}%^${hops} × ${(spawnRate * 100).toFixed(0)}%^${hops - 1} = ${(successFactor * 100).toFixed(1)}% (every chain step succeeds and spawns)`
-                : `${(successFactor * 100).toFixed(1)}% (per-crime baseline)`;
+                ? `${thisRateLabel} × ${pct(successRate, 0)}^${hops - 1} × ${pct(spawnRate, 0)}^${hops - 1} = ${pct(successFactor)} (every chain step succeeds and spawns)`
+                : `${pct(successFactor)} (${weighted?.rate != null ? 'weighted by members' : 'per-crime baseline'})`;
+
+            let weightingDetail = '';
+            if (weighted?.rate != null) {
+                weightingDetail = weighted.parts.map(p =>
+                    `${escapeHtml(p.role)}: ${p.chance}%${p.filled ? '' : ` <span style="color:${t.textMuted}">(open, assumed)</span>`} × ${p.weight.toFixed(1)}% weight`,
+                ).join('<br>');
+            } else if (weighted) {
+                weightingDetail = `<span style="color:${t.textMuted}">flat baseline: ${escapeHtml(weighted.reason)}</span>`;
+            }
 
             const lblStyle = `${fText(t.textMuted, '10px', 'normal')} text-transform:uppercase; letter-spacing:0.04em; white-space:nowrap;`;
             const valStyle = `${fText(t.textPrimary, '11px', 'normal')}`;
@@ -897,12 +1180,13 @@
 
             const row = document.createElement('div');
             row.className = 'ev-display-final';
+            row.dataset.sig = signature;
             row.setAttribute('style', `background:${t.bg} !important; border-top:1px solid ${t.border} !important; border-bottom:1px solid ${t.border} !important; padding:6px 10px; box-sizing:border-box; width:100%;`);
             row.innerHTML = `
                 <div class="ev-summary" style="display:flex; align-items:center; gap:12px; flex-wrap:wrap;">
                     <span style="${fText(t.accentCyan, '11px')}">${dailyLabel}:</span>
                     <span style="${fText(t.accentAmber, '13px')}">${fmt(daily)}</span>
-                    <span style="${fText(t.textMuted, '10px', 'normal')}">(${fmt(avg)} total)</span>
+                    <span style="${fText(t.textMuted, '10px', 'normal')}">(${fmt(avg)} total · ${pct(thisRate, 0)} success)</span>
                     <button type="button" class="ev-toggle" style="background:${t.buttonBg}; color:${t.accentCyan}; border:1px solid ${t.accentCyan}; width:18px; height:18px; line-height:1; border-radius:50%; cursor:pointer; padding:0; font-family: 'Courier New', monospace; font-weight:bold; font-size:11px; margin-left:auto;">?</button>
                 </div>
                 <div class="ev-details" style="display:none; border-top:1px solid ${t.divider}; margin-top:6px; padding-top:6px;">
@@ -916,6 +1200,7 @@
                         ${terminal.items ? detailRow(`Items (${valuation} value)`, itemRowsHtml) : ''}
                         ${terminal.items ? detailRow('Raw value', fmtRange(rawLow, rawHigh)) : ''}
                         ${detailRow('Faction cut', `${(factionRate * 100).toFixed(1)}% → ${fmtRange(factionLow, factionHigh)}`)}
+                        ${weightingDetail ? detailRow('Role weighting', weightingDetail) : ''}
                         ${detailRow('Success', successDetail)}
                         ${detailRow('After success', fmtRange(adjLow, adjHigh))}
                         ${detailRow('Per slot', `${fmtRange(min, max)} <span style="color:${t.textMuted}">(÷ ${pool})</span>`)}
@@ -974,7 +1259,7 @@
 
     function removeOcUi() {
         document.getElementById('oc-persistent-panel')?.remove();
-        document.querySelectorAll('.ev-display-final').forEach(el => el.remove());
+        document.querySelectorAll('.ev-display-final, .oc-eff-weight').forEach(el => el.remove());
     }
 
     let loggedGate = false;
@@ -999,6 +1284,7 @@
             // need market prices. The panel itself explains this when no key
             // is set, so we render unconditionally.
             if (settings.apiKey) syncMarketPrices();
+            syncRoleWeights();
             injectControlPanel();
             drawStats();
         } finally {
@@ -1013,6 +1299,10 @@
     GM_registerMenuCommand('OC: Set faction payout %', promptPayout);
     GM_registerMenuCommand('OC: Set success baseline %', promptSuccessBaseline);
     GM_registerMenuCommand('OC: Force market sync', () => syncMarketPrices(true));
+    GM_registerMenuCommand('OC: Force role weights sync', () => syncRoleWeights(true));
+    GM_registerMenuCommand('OC: Toggle weighted success', toggleWeightedSuccess);
+    GM_registerMenuCommand('OC: Set assumed joiner success %', promptAssumedJoin);
+    GM_registerMenuCommand('OC: Toggle role weights', toggleRoleWeights);
 
     function start() {
         // Modal gating, API sync, and panel injection all happen inside
