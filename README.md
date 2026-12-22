@@ -2,11 +2,11 @@
 
 A userscript that adds a payout line to every Organized Crime 2.0 card on your faction's crimes page: your expected cut per slot, and what that works out to **per day** of planning, so you can tell which open slot is actually worth joining.
 
-![Daily payout line and role weights on an OC card](docs/screenshots/crime-cards.png)
+![Daily payout line and role weights on an OC card](https://raw.githubusercontent.com/pedroximeneztorn/torn-oc-payout-per-day/main/docs/screenshots/crime-cards.png)
 
 Click the `?` on the line to see the full working: raw payout, faction cut, success chance, chain pool and per-slot share.
 
-![Expanded calculation breakdown](docs/screenshots/breakdown.png)
+![Expanded calculation breakdown](https://raw.githubusercontent.com/pedroximeneztorn/torn-oc-payout-per-day/main/docs/screenshots/breakdown.png)
 
 ## How it calculates
 
@@ -20,7 +20,7 @@ Click the `?` on the line to see the full working: raw payout, faction cut, succ
 
 The settings panel sits under the OC tabs. The same options are in the Tampermonkey menu:
 
-![Settings panel](docs/screenshots/settings.png)
+![Settings panel](https://raw.githubusercontent.com/pedroximeneztorn/torn-oc-payout-per-day/main/docs/screenshots/settings.png)
 
 - **Faction payout %**: the share your faction pays out to participants (default 90%).
 - **Success baseline %**: the assumed chance of a single crime succeeding (default 80%), used when weighted success is off or unavailable, and for later chain steps.

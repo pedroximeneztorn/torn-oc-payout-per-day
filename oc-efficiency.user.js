@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn OC 2.0 Daily Payout
 // @namespace    http://tampermonkey.net/
-// @version      0.2.0
+// @version      0.2.1
 // @description  Estimates min/max/avg/daily payout per slot for OC 2.0 crimes, with a 24h API price cache. Optionally weights success by who's already in the crime.
 // @author       rem4rk
 // @author       PedroXimenez
@@ -930,13 +930,15 @@
     }
 
     // --- Time-until-execution parsing ---
-    // Each active OC card has an element whose aria-label is a structured
-    // time string like "2 days 22 hours 6 minutes 55 seconds". That's the
-    // queue countdown — assuming every remaining slot consumes its full 24h
-    // planning window, that's roughly when this OC will pay out. Per-slot
-    // caps render as "24 hours" (no minutes/seconds), which we exclude so we
-    // don't confuse them with the queue timer.
+    // A card's phase icon says what its timer counts down to. On "expiring"
+    // cards it's the time until the crime times out, not until it executes,
+    // so those use the nominal length instead. The timer's
+    // aria-label is a structured string like "2 days 22 hours 6 minutes 55
+    // seconds". Per-slot caps render as "24 hours" (no minutes/seconds),
+    // which we exclude so we don't confuse them with the queue timer.
     function parseRemainingDays(crimeEl) {
+        const phase = crimeEl.querySelector('[class*="iconContainer___"][aria-label]')?.getAttribute('aria-label');
+        if (phase === 'expiring') return null;
         for (const el of crimeEl.querySelectorAll('[aria-label]')) {
             const lbl = (el.getAttribute('aria-label') || '').trim();
             const m = lbl.match(/^(?:(\d+)\s*days?\s*)?(?:(\d+)\s*hours?\s*)?(?:(\d+)\s*minutes?\s*)?(?:(\d+)\s*seconds?\s*)?$/i);
